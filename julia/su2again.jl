@@ -1,6 +1,8 @@
-using ITensors, ITensorMPS
-using Plots
+module SU2_var
 
+using ITensors, ITensorMPS, CUDA, Adapt
+using Plots
+export Start_simulation
 red(n)=2*n+1
 green(n)=2*n+2
 function get_kinetic_hamiltonian(epsilon,N,seiten)
@@ -184,6 +186,9 @@ end
 function get_electric_flux(psi,N,sites;n1=-1,n2=-1)
 
     flux = zeros(N)
+    Ex_op=MPO[]
+    Ey_op=MPO[]
+    Ez_op=MPO[]
 
     for n in 0:N-1
 
@@ -198,21 +203,49 @@ function get_electric_flux(psi,N,sites;n1=-1,n2=-1)
             inner(Ey,psi,Ey, psi) +
             inner(Ez,psi, Ez, psi)
         )
+        push!(Ex_op,Ex)
+        push!(Ey_op,Ey)
+        push!(Ez_op,Ez)
     end
 
-    return flux
+    return flux,Ex_op,Ey_op,Ez_op
 end
-function Start_simulation(epsilon,m,g,a,N,n1,n2,lambda;calc::Bool=true,plt::Bool=true,nsweeps=15,cutoff=1e-12,maxdim=400)
+function Start_simulation(m,g,a,N,n1,n2,lambda;calc::Bool=true,plt::Bool=false,nsweeps=15,cutoff=1e-12,accuracy=1e-8,cuda::Bool=false)
     sites=siteinds("S=1/2",2*N+2)
-    H_mpo=get_hamiltonian_mpo(epsilon,m,g,a,N,n1,n2,lambda,sites)
+    max_bond=50
+    H_mpo=get_hamiltonian_mpo(1/2a,m,g,a,N,n1,n2,lambda,sites)
     psi_0=random_mps(sites)
-    energy,psi=dmrg(H_mpo,psi_0;cutoff=cutoff,nsweeps=nsweeps,maxdim=maxdim)
+    Delta=4
+    i=0
+    energy_prev=0
+    psi=nothing
+    energy=nothing
+    if cuda
+        psi_0=cu(psi_0)
+        H_mpo=cu(H_mpo)
+    end
+    cuda && CUDA.synchronize()
+    while Delta>accuracy
+        energy,psi=dmrg(H_mpo,psi_0;cutoff=cutoff,nsweeps=nsweeps,maxdim=max_bond)
+        cuda && CUDA.synchronize()
+        
+        i+=1
+        if i >1
+            Delta=abs(energy_prev-energy)
+        end
+        psi_0=psi
+        energy_prev= energy
+        max_bond=2*max_bond
+        
+    end
     if calc
         
         Z=expect(psi,"Z")
+        cuda && CUDA.synchronize()
+        cuda && (psi=adapt(Array,psi))
         n_r = [(1+Z[2*i+1])/2 for i in 0:N-1]
         n_g = [(1+Z[2*i+2])/2 for i in 0:N-1]
-        flux=get_electric_flux(psi,N,sites;n1=n1,n2=n2)
+        flux,Ex_op,Ey_op,Ez_op=get_electric_flux(psi,N,sites;n1=n1,n2=n2)
         if plt
             p1=scatter(0:N-1, n_r, label="Red",color="red")
             ylims!(p1,0,1)
@@ -226,8 +259,10 @@ function Start_simulation(epsilon,m,g,a,N,n1,n2,lambda;calc::Bool=true,plt::Bool
             p_tot=plot(p1, p2,p3, layout=(3,1), size=(700,900))
             display(p_tot)
         end
-        return energy, psi,n_r,n_g, flux
+        return energy,psi,n_r,n_g,Z,flux,Ex_op,Ey_op,Ez_op
 
     end
     return energy, psi
 end
+
+end #module end
